@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+__pycache__/
+
+# Answer lists: keep them out of a public repo so players can't look answers up.
+# They stay on this computer; `npm run deploy` still uses them.
+worker/bank.json
+data/lootdrop.db
+data/new-questions.txt

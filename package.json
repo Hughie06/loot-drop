@@ -1,0 +1,12 @@
+{
+  "name": "loot-drop",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler d1 migrations apply lootdrop --local && wrangler dev",
+    "deploy": "wrangler d1 migrations apply lootdrop --remote && wrangler deploy",
+    "test": "node tests/check.js && node tests/api.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

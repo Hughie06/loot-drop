@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Loot Drop</title>
+<meta name="claude:search" content="Loot Drop is a daily video game trivia game. Each day the player gets seven open questions, such as naming a Pokémon starter or a Sega console, and types an answer before a 25 second timer runs out. Rarer correct answers open better treasure chests, from Common to Legendary, and score more gold. It has a pixel-art treasure chest, a shareable emoji result, streak stats and a practice mode.">
+<meta name="theme-color" content="#14111f">
+<link rel="preload" href="fonts/atkinson-hyperlegible-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/silkscreen-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div class="scene" aria-hidden="true">
+  <div class="torch left"><svg viewBox="0 0 8 20" shape-rendering="crispEdges"><g class="flame"><rect x="3" y="0" width="2" height="2" fill="#ffe680"/><rect x="2" y="2" width="4" height="2" fill="#ffb020"/><rect x="1" y="4" width="6" height="3" fill="#ff7a10"/><rect x="2" y="7" width="4" height="1" fill="#d94a00"/></g><rect x="2" y="8" width="4" height="2" fill="#6b6478"/><rect x="3" y="10" width="2" height="8" fill="#5b2f14"/><rect x="1" y="12" width="6" height="1" fill="#4a4358"/></svg></div>
+  <div class="torch right"><svg viewBox="0 0 8 20" shape-rendering="crispEdges"><g class="flame"><rect x="3" y="0" width="2" height="2" fill="#ffe680"/><rect x="2" y="2" width="4" height="2" fill="#ffb020"/><rect x="1" y="4" width="6" height="3" fill="#ff7a10"/><rect x="2" y="7" width="4" height="1" fill="#d94a00"/></g><rect x="2" y="8" width="4" height="2" fill="#6b6478"/><rect x="3" y="10" width="2" height="8" fill="#5b2f14"/><rect x="1" y="12" width="6" height="1" fill="#4a4358"/></svg></div>
+  <div class="embers" id="embers"></div>
+</div>
+<header class="bar">
+  <h1 class="logo"><span class="logo-coin" aria-hidden="true"></span>Loot Drop</h1>
+  <span id="dayLabel" class="day"></span>
+  <span id="streakChip" class="streak" hidden></span>
+  <button id="helpBtn" class="icon-btn" aria-label="How to play">?</button>
+</header>
+
+<main>
+  <!-- The vault: chest, reveal and running score -->
+  <section class="vault" id="stage" aria-label="Treasure chest">
+    <div class="hud" id="hud" hidden>
+      <ol class="pips" id="pips" aria-label="Progress"></ol>
+      <div class="purse" aria-live="polite"><span class="coin" aria-hidden="true"></span><b id="purse">0</b><span class="sr"> gold</span></div>
+    </div>
+    <div class="rays" aria-hidden="true"></div>
+    <div class="chest-wrap" id="chestWrap">
+      <svg class="chest" id="chest" viewBox="0 0 20 18" shape-rendering="crispEdges" role="img" aria-label="Treasure chest">
+        <!-- outline -->
+        <rect x="2" y="1" width="16" height="1" fill="var(--outline)"/>
+        <rect x="1" y="2" width="18" height="1" fill="var(--outline)"/>
+        <rect x="0" y="3" width="20" height="15" fill="var(--outline)"/>
+        <g class="lid">
+          <rect x="3" y="2" width="14" height="1" fill="var(--wood-hi)"/>
+          <rect x="1" y="3" width="18" height="1" fill="var(--wood-hi)"/>
+          <rect x="1" y="4" width="18" height="3" fill="var(--wood)"/>
+          <rect x="1" y="7" width="18" height="1" fill="var(--wood-lo)"/>
+          <rect x="1" y="3" width="2" height="5" fill="var(--trim)"/>
+          <rect x="17" y="3" width="2" height="5" fill="var(--trim)"/>
+          <rect x="9" y="2" width="2" height="6" fill="var(--trim)"/>
+          <rect x="1" y="3" width="1" height="1" fill="var(--trim-hi)"/>
+          <rect x="9" y="2" width="1" height="1" fill="var(--trim-hi)"/>
+        </g>
+        <rect x="1" y="8" width="18" height="9" fill="var(--wood)"/>
+        <rect x="3" y="11" width="14" height="1" fill="var(--wood-lo)"/>
+        <rect x="3" y="14" width="14" height="1" fill="var(--wood-lo)"/>
+        <rect x="1" y="16" width="18" height="1" fill="var(--wood-lo)"/>
+        <rect x="1" y="8" width="18" height="1" fill="var(--trim)"/>
+        <rect x="1" y="8" width="2" height="9" fill="var(--trim)"/>
+        <rect x="17" y="8" width="2" height="9" fill="var(--trim)"/>
+        <rect x="1" y="16" width="2" height="1" fill="var(--trim-lo)"/>
+        <rect x="17" y="16" width="2" height="1" fill="var(--trim-lo)"/>
+        <rect x="8" y="8" width="4" height="4" fill="var(--trim)"/>
+        <rect x="8" y="8" width="4" height="1" fill="var(--trim-hi)"/>
+        <rect x="9" y="9" width="2" height="2" fill="var(--outline)"/>
+      </svg>
+    </div>
+    <div class="burst" id="burst" aria-hidden="true"></div>
+    <div class="flash" aria-hidden="true"></div>
+    <div class="reveal" id="reveal" aria-live="polite">
+      <span class="badge" id="revealTier"></span>
+      <strong class="reveal-name" id="revealName"></strong>
+      <span class="reveal-pts" id="revealPts"></span>
+      <span class="reveal-note" id="revealNote"></span>
+    </div>
+  </section>
+
+  <!-- Start -->
+  <section id="intro" class="panel">
+    <h2 class="headline">Seven questions. Rare answers drop better loot.</h2>
+    <p class="lede">Type any correct answer before the 25 second timer runs out. Answers few people think of open rarer chests and earn more gold.</p>
+    <ol class="ladder" id="ladder" aria-label="Loot tiers"></ol>
+    <div class="row">
+      <button id="playBtn" class="primary big">Play today's drop</button>
+      <button id="practiceBtn" class="ghost">Practice round</button>
+    </div>
+    <p id="introMsg" class="feedback bad" aria-live="polite"></p>
+  </section>
+
+  <!-- Question -->
+  <section id="play" class="panel" hidden>
+    <div class="meta"><span id="qNum"></span><span id="qCat" class="chip"></span></div>
+    <h2 id="qText" class="question"></h2>
+    <div class="timer-row" aria-hidden="true"><div class="timer"><div id="timerFill"></div></div><span id="timerNum"></span></div>
+    <form id="answerForm" class="answer-row" autocomplete="off">
+      <label for="answer" class="sr">Your answer</label>
+      <input id="answer" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" enterkeyhint="go" placeholder="Type an answer">
+      <button class="primary" type="submit" id="submitBtn">Open</button>
+      <button class="ghost" type="button" id="skipBtn">Skip</button>
+      <button class="primary" type="button" id="nextBtn" hidden>Next</button>
+    </form>
+    <ul class="tries" id="tries" aria-label="Answers not on the list"></ul>
+    <p id="feedback" class="feedback" aria-live="polite"></p>
+  </section>
+
+  <!-- Results -->
+  <section id="results" class="panel" hidden>
+    <div class="score-head">
+      <p class="total"><strong id="total">0</strong> <span id="totalMax"></span></p>
+      <p class="rank" id="rank"></p>
+    </div>
+    <ol class="haul" id="haul"></ol>
+    <div class="row">
+      <button id="shareBtn" class="primary big">Copy result</button>
+      <button id="againBtn" class="ghost">Practice round</button>
+    </div>
+    <pre id="shareText" class="share"></pre>
+    <dl class="stats" id="stats"></dl>
+    <p class="next" id="nextDrop"></p>
+  </section>
+</main>
+
+<dialog id="help">
+  <h2>How to play</h2>
+  <p>Every day there is one new drop of seven video game questions, the same for everyone.</p>
+  <p>Type any correct answer. Small typos are fine. If an answer isn't on the list, try another while the timer runs.</p>
+  <ol class="tiers" id="tierList"></ol>
+  <p>The best possible score is <span id="helpMax"></span> gold. Come back tomorrow for a new drop.</p>
+  <h3>Privacy</h3>
+  <p class="small">Loot Drop has no accounts, ads or trackers. Your browser keeps a random player ID so you can pick up today's drop where you left off. The server stores the answers you type, to check them and to learn which answers are rare. Typed answers are deleted after 90 days. Your IP address is used to stop abuse; only a scrambled code that changes every day is kept, never the address itself.</p>
+  <form method="dialog"><button class="primary">Got it</button></form>
+</dialog>
+
+<script src="js/engine.js"></script>
+<script src="js/fx.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
