@@ -15,6 +15,8 @@ Loot Drop answer database and collector.
   python3 tools/lootdb.py reject <id> <name>     hide an answer (stays hidden after re-collecting)
   python3 tools/lootdb.py restore <id> <name>
   python3 tools/lootdb.py tier <id> <name> <C|U|R|E|L|auto>   lock a tier by hand, or unlock
+  python3 tools/lootdb.py unalias <id> <name> <alias...>  stop accepting an alias (stays off after re-collecting)
+  python3 tools/lootdb.py clean-aliases [--dry]  drop collected aliases that fail the alias rules (see alias_ok)
 
 Standard library only (Python 3.9+). `plays` runs wrangler through npx, so it needs Node.
 """
@@ -87,6 +89,7 @@ NEW_COLUMNS = [
     ("answers", "hand_tier", "TEXT"),            # the hand-picked tier, kept when play data re-tiers
     ("answers", "picks", "INTEGER NOT NULL DEFAULT 0"),  # players whose answer this was
     ("questions", "source", "TEXT"),             # JSON source spec found by `import` (overrides sources.py)
+    ("aliases", "status", "TEXT NOT NULL DEFAULT 'active'"),  # active | rejected (`unalias`, `clean-aliases`)
 ]
 MENTIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS mentions (
@@ -179,17 +182,96 @@ def find(con, qid, name):
     row = con.execute("SELECT * FROM answers WHERE question_id=? AND norm=?", (qid, norm(name))).fetchone()
     if not row:
         row = con.execute("""SELECT a.* FROM answers a JOIN aliases s ON s.answer_id=a.id
-                             WHERE a.question_id=? AND s.norm=?""", (qid, norm(name))).fetchone()
+                             WHERE a.question_id=? AND s.norm=? AND s.status='active'""", (qid, norm(name))).fetchone()
     if not row:
         sys.exit(f"No answer '{name}' on {qid}")
     return row
 
 
-def add_alias(con, answer_id, alias, origin):
+ROMAN = {"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10, "xi": 11,
+         "xii": 12, "xiii": 13, "xiv": 14, "xv": 15, "xvi": 16}
+NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+
+
+def words(s):
+    s = unicodedata.normalize("NFD", str(s))
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn").lower()
+    return re.findall(r"[a-z]+|[0-9]+", s)
+
+
+def numbers(s):
+    """The numbers a title carries: digits, Roman numerals (II-XVI, V, X) and number words."""
+    s = re.sub(r"\([^)]*\)", " ", str(s))  # "(2006 video game)" disambiguators don't count
+    out = set()
+    for w in words(s):
+        if w.isdigit():
+            out.add(int(w))
+        elif w in ROMAN:
+            out.add(ROMAN[w])
+        elif w in NUMBER_WORDS:
+            out.add(NUMBER_WORDS[w])
+    return out
+
+
+# Words that mark a redirect to something about a game rather than the game itself.
+JUNK_ALIAS_WORDS = set("""soundtrack soundtracks music ost album radio fm controversy controversies criticism marketing
+    promotion development characters character weapons weapon engine zone season mission missions trailer""".split())
+
+
+def _initials(name):
+    return "".join(w[0] for w in words(re.sub(r"\([^)]*\)", " ", name)) if not w.isdigit() and w not in ROMAN)
+
+
+def alias_ok(name, alias):
+    """Is a collected alias (a Wikipedia redirect or Wikidata label) safe to accept for `name`?
+    Redirects often point at a series, a sequel or a character article, so:
+    - no "List of ..." / "... characters in ..." pages;
+    - an alias may not carry a number the name doesn't ("Two Worlds 3" for Two Worlds II, "Halo 6"
+      for Halo Infinite). Allowed: a year, and "1" when the name has no number ("Portal 1");
+    - no "Music of ...", "... FM", "... controversies" pages (JUNK_ALIAS_WORDS);
+    - a one-word alias must be a word of the name, the start of it, or its initials plus the
+      name's number ("Scout", "Kitchen", "Tofu", "ElectroChoc" are dropped; "HL2", "FFVII", "MWII" stay).
+      This also drops one-word regional titles ("Rockman"): add those by hand."""
     n = norm(alias)
+    if n.startswith("listof") or "charactersin" in n or "weaponsin" in n or "characterof" in n:
+        return False
+    if JUNK_ALIAS_WORDS & set(words(alias)) - set(words(name)):  # "Music of ...", "... FM", "... controversies"
+        return False
+    have = numbers(name)
+    extra = {x for x in numbers(alias) - have if not 1950 <= x <= 2039 and not (x == 1 and not have)}
+    if extra:
+        return False
+    aw = words(re.sub(r"\([^)]*\)", " ", alias))
+    if len(aw) == 1:
+        w, nw = aw[0], words(name)
+        if w in nw or norm(name).startswith(w):
+            return True
+        ini = _initials(name)
+        m = re.match(r"^([a-z]+?)(\d+|xvi|xiv|xv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii)?$", w)
+        if m and len(m.group(1)) >= 2 and m.group(1) in ini:
+            num = m.group(2)
+            if not num:
+                return True
+            val = int(num) if num.isdigit() else ROMAN[num]
+            return val in have or (val == 1 and not have)
+        return False
+    return True
+
+
+def add_alias(con, answer_id, alias, origin):
+    """Hand-typed aliases (manual, seed) are always kept. Collected ones go through alias_ok(),
+    and an alias removed with `unalias` stays removed (its row is kept with status 'rejected')."""
+    n = norm(alias)
+    if origin not in ("manual", "seed"):
+        row = con.execute("SELECT name FROM answers WHERE id=?", (answer_id,)).fetchone()
+        if row and not alias_ok(row[0], alias):
+            return
     if len(n) >= 1:
         con.execute("INSERT OR IGNORE INTO aliases(answer_id, alias, norm, origin) VALUES (?,?,?,?)",
                     (answer_id, alias.replace("|", "/"), n, origin))
+        if origin == "manual":  # typing an alias by hand brings back one that was unaliased
+            con.execute("UPDATE aliases SET status='active' WHERE answer_id=? AND norm=?", (answer_id, n))
 
 
 # ---------------------------------------------------------------- seed
@@ -690,12 +772,16 @@ def collect_one(con, qid, spec, dry=False):
     new = linked = 0
     fresh = []
     for key, g in groups.items():
-        keys = [key] + [norm(a) for a in g["alts"]]
+        # Drop redirects that name something else (a sequel, a character, a list page...).
+        g["alts"] = {a for a in g["alts"] if alias_ok(g["label"], a)}
         row = con.execute("SELECT id FROM answers WHERE question_id=? AND norm=?", (qid, key)).fetchone()
-        if not row:  # matches a hand-typed answer by one of its aliases?
-            for k in keys:
-                row = con.execute("""SELECT a.id FROM answers a LEFT JOIN aliases s ON s.answer_id=a.id
-                                     WHERE a.question_id=? AND (a.norm=? OR s.norm=?) LIMIT 1""", (qid, k, k)).fetchone()
+        if not row:  # the label is a known alias ("Tails" typed by hand, "Miles Prower" collected)?
+            row = con.execute("""SELECT a.id FROM answers a JOIN aliases s ON s.answer_id=a.id AND s.status='active'
+                                 WHERE a.question_id=? AND s.norm=? LIMIT 1""", (qid, key)).fetchone()
+        if not row:  # one of its redirects is an existing answer's name? Matching other answers'
+            # aliases here used to chain unrelated games together (Sonic Adventure 2 into Sonic 2).
+            for k in {norm(a) for a in g["alts"]}:
+                row = con.execute("SELECT id FROM answers WHERE question_id=? AND norm=?", (qid, k)).fetchone()
                 if row:
                     break
         if dry:
@@ -1069,7 +1155,7 @@ def d1_query(sql, local):
 
 def answer_id_for(con, qid, name):
     n = norm(name)
-    row = con.execute("""SELECT a.id FROM answers a LEFT JOIN aliases s ON s.answer_id=a.id
+    row = con.execute("""SELECT a.id FROM answers a LEFT JOIN aliases s ON s.answer_id=a.id AND s.status='active'
                          WHERE a.question_id=? AND (a.norm=? OR s.norm=?)
                          ORDER BY a.norm=? DESC LIMIT 1""", (qid, n, n, n)).fetchone()
     return row[0] if row else None
@@ -1122,7 +1208,7 @@ def cmd_misses(args):
     qid = args[0]
     taken = {r[0] for r in con.execute("""SELECT norm FROM answers WHERE question_id=?
                                           UNION SELECT s.norm FROM aliases s JOIN answers a ON a.id=s.answer_id
-                                          WHERE a.question_id=?""", (qid, qid))}
+                                          WHERE a.question_id=? AND s.status='active'""", (qid, qid))}
     rows = [r for r in con.execute("SELECT * FROM misses WHERE question_id=? ORDER BY count DESC, input", (qid,))
             if r["norm"] not in taken]
     for r in rows[:int(args[1]) if len(args) > 1 else 40]:
@@ -1144,13 +1230,14 @@ def cmd_export(args):
         owners = {}
         for a in answers:
             owners.setdefault(a["norm"], set()).add(a["id"])
-            for s in con.execute("SELECT norm FROM aliases WHERE answer_id=?", (a["id"],)):
+            for s in con.execute("SELECT norm FROM aliases WHERE answer_id=? AND status='active'", (a["id"],)):
                 owners.setdefault(s["norm"], set()).add(a["id"])
         names = {a["norm"] for a in answers}
         by_tier = {t: [] for t in TIERS}
         for a in answers:
             seen, parts = {a["norm"]}, [a["name"]]
-            for s in con.execute("SELECT alias, norm FROM aliases WHERE answer_id=? ORDER BY origin DESC, alias", (a["id"],)):
+            for s in con.execute("SELECT alias, norm FROM aliases WHERE answer_id=? AND status='active' ORDER BY origin DESC, alias",
+                                 (a["id"],)):
                 if s["norm"] in seen or len(owners[s["norm"]]) > 1 or (s["norm"] in names and s["norm"] != a["norm"]):
                     continue
                 seen.add(s["norm"])
@@ -1211,6 +1298,39 @@ def cmd_status(args, status):
     print(f"{a['name']}: {status}")
 
 
+def cmd_unalias(args):
+    """unalias <id> <answer> <alias...>: stop accepting these aliases for that answer."""
+    if len(args) < 3:
+        sys.exit("usage: unalias <id> <answer> <alias> [alias...]")
+    con = db()
+    a = find(con, args[0], args[1])
+    for alias in args[2:]:
+        n = norm(alias)
+        hit = con.execute("UPDATE aliases SET status='rejected' WHERE answer_id=? AND norm=?", (a["id"], n)).rowcount
+        if not hit:  # not there yet: block it so a later collect can't add it
+            con.execute("INSERT INTO aliases(answer_id, alias, norm, origin, status) VALUES (?,?,?,'manual','rejected')",
+                        (a["id"], alias, n))
+        print(f"{a['name']}: no longer accepts '{alias}'")
+    con.commit()
+    print("Run `export` to update worker/bank.json.")
+
+
+def cmd_clean_aliases(args):
+    """Reject every collected alias that alias_ok() would refuse today (hand-typed ones are kept)."""
+    dry = "--dry" in args
+    con = db()
+    rows = con.execute("""SELECT s.rowid AS rid, a.question_id, a.name, s.alias FROM aliases s JOIN answers a ON a.id=s.answer_id
+                          WHERE s.status='active' AND s.origin NOT IN ('manual','seed')""").fetchall()
+    bad = [r for r in rows if not alias_ok(r["name"], r["alias"])]
+    for r in bad:
+        print(f"  {r['question_id']:24} {r['name'][:40]:40} x {r['alias']}")
+        if not dry:
+            con.execute("UPDATE aliases SET status='rejected' WHERE rowid=?", (r["rid"],))
+    con.commit()
+    print(f"{len(bad)} of {len(rows)} collected aliases {'would be' if dry else ''} rejected."
+          + ("" if dry else " Run `export` to update worker/bank.json."))
+
+
 def cmd_tier(args):
     qid, name, tier = args
     con = db()
@@ -1236,6 +1356,7 @@ def main():
      "plays": cmd_plays, "misses": cmd_misses, "import": cmd_import, "find": cmd_find, "merge": cmd_merge,
      "report": cmd_report, "show": cmd_show, "add": cmd_add, "tier": cmd_tier,
      "reject": lambda a: cmd_status(a, "rejected"), "restore": lambda a: cmd_status(a, "active"),
+     "unalias": cmd_unalias, "clean-aliases": cmd_clean_aliases,
      }.get(cmd, lambda a: sys.exit(__doc__))(args)
 
 

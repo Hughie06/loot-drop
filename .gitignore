@@ -8,3 +8,6 @@ __pycache__/
 worker/bank.json
 data/lootdrop.db
 data/new-questions.txt
+
+# Maintainer notes (answers, abuse limits, launch to-dos): local only
+MAINTAINING.md

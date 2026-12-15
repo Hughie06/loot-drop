@@ -10,6 +10,22 @@
  *   POST /api/ask      {pid, round, idx}         start a question's clock (idempotent)
  *   POST /api/guess    {pid, round, idx, text}   check one answer
  *   POST /api/resolve  {pid, round, idx, reason} skip or time out
+ *   POST /api/answers  {pid, round}              every answer + pick counts (finished rounds only)
+ *   POST /api/stats    {pid, round}              score vs. that day's daily players (finished rounds only)
+ *
+ * Modes for /api/round:
+ *   daily    the drop for `day` (must be open somewhere on Earth). One per player per day.
+ *   practice 7 random questions. Counts against the per-network PRACTICE_PER_DAY quota.
+ *   archive  replay past drop `day` (1 <= day < newest open drop): same questions and seed
+ *            as that daily. One per player per day; if the player already has the daily
+ *            round for that day, that daily round is returned instead (mode "daily").
+ *            New archive rounds share the practice quota. Archive rounds are never play
+ *            data: every query that feeds rarity, shares or stats filters mode = 'daily'.
+ *
+ * /api/stats returns {day, mode, score, players, mean, percentile, histogram}: players,
+ * mean and the 7 histogram buckets (100 gold wide, last one 600-700) cover finished daily
+ * rounds for the day; percentile (0..1, null under 5 players) is the share of those other
+ * daily players who scored lower, ties counting half.
  *
  * Everything else is served from public/.
  */
@@ -22,7 +38,9 @@ const MAX_GUESSES = 40;       // per question: stops scripts from brute-forcing 
 const MAX_INPUT = 120;
 const MAX_BODY = 2048;        // bytes; every real request is far smaller
 const SHARE_MIN_PLAYERS = 20; // show "x% of players said this" from this many players on a question
-const PRACTICE_PER_DAY = 60;  // practice rounds per network per day: stops slow scraping of the answer bank
+const PRACTICE_PER_DAY = 60;  // practice + archive rounds per network per day: stops slow scraping of the answer bank
+                              // (env var PRACTICE_PER_DAY overrides it, e.g. `wrangler dev --var PRACTICE_PER_DAY:5` for tests)
+const STATS_CACHE_S = 60;     // per-day score aggregate is cached this long
 const GUESS_RETENTION_DAYS = 90;
 const HOUR = 3600000;
 
@@ -105,7 +123,7 @@ function openDays(now = Date.now()) {
   return { first: E.dayNumber(new Date(now - 12 * HOUR)), last: E.dayNumber(new Date(now + 14 * HOUR)) };
 }
 
-const ROUTES = { round: startRound, ask, guess, resolve, answers };
+const ROUTES = { round: startRound, ask, guess, resolve, answers, stats };
 
 /* ---------- helpers ---------- */
 
@@ -118,9 +136,15 @@ function publicPrompt(p) {
   return { id: p.id, category: p.category, text: p.text };
 }
 
+function checkIdx(round, idx) {
+  const n = JSON.parse(round.prompt_ids).length;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= n) throw new HttpError(400, "Bad question number");
+  return idx;
+}
+
 function promptOf(round, idx) {
   const ids = JSON.parse(round.prompt_ids);
-  if (!Number.isInteger(idx) || idx < 0 || idx >= ids.length) throw new HttpError(400, "Bad question number");
+  checkIdx(round, idx);
   const p = byId.get(ids[idx]);
   if (!p) throw new HttpError(410, "This question was retired. Start a new round.");
   return p;
@@ -163,31 +187,49 @@ async function endTurn(env, round, turn, fields, now) {
 
 async function startRound(b, env, ip) {
   const pid = checkPid(b.pid);
-  const mode = b.mode === "practice" ? "practice" : "daily";
+  const mode = b.mode === "practice" || b.mode === "archive" ? b.mode : "daily";
   const today = E.dayNumber(new Date()); // UTC on the server
+  const open = openDays();
   let day = today;
   if (mode === "daily") {
     // The page counts days in the player's time zone, which can be a day either side of UTC.
     day = Number(b.day);
-    const open = openDays();
     if (!Number.isInteger(day) || day < 1 || day < open.first || day > open.last) throw new HttpError(400, "That drop isn't open.");
+  } else if (mode === "archive") {
+    // Any drop that is no longer the newest anywhere on Earth.
+    day = Number(b.day);
+    if (!Number.isInteger(day) || day < 1 || day >= open.last) throw new HttpError(400, "That drop isn't in the archive yet.");
   }
-  const hash = await ipHash(env, ip, today);
-  if (mode === "practice") {
-    const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM rounds WHERE ip_hash = ? AND day = ? AND mode = 'practice'")
-      .bind(hash, today).first("n");
-    if (used >= PRACTICE_PER_DAY) throw new HttpError(429, "That's all the practice for today. Come back tomorrow!");
+
+  let round = null;
+  if (mode === "archive") {
+    // The player's own daily round for that day wins (resume or results); then an earlier archive round.
+    round = await env.DB.prepare(
+      "SELECT * FROM rounds WHERE pid = ? AND day = ? AND mode IN ('daily', 'archive') ORDER BY mode = 'daily' DESC LIMIT 1"
+    ).bind(pid, day).first();
   }
-  const prompts = mode === "daily" ? E.promptsForDay(BANK, day) : E.randomPrompts(BANK);
-  const id = crypto.randomUUID();
-  const seed = mode === "daily" ? day * 31 : Math.floor(Math.random() * 1e9);
-  // One daily round per player and day: a second insert is ignored and the first is resumed.
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO rounds (id, pid, mode, day, prompt_ids, seed, created_at, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(id, pid, mode, day, JSON.stringify(prompts.map(p => p.id)), seed, Date.now(), hash).run();
-  const round = mode === "daily"
-    ? await env.DB.prepare("SELECT * FROM rounds WHERE pid = ? AND mode = 'daily' AND day = ?").bind(pid, day).first()
-    : await env.DB.prepare("SELECT * FROM rounds WHERE id = ?").bind(id).first();
+
+  if (!round) {
+    const hash = await ipHash(env, ip, today);
+    if (mode !== "daily") {
+      // The hash is salted with today's date, so this counts only rounds started today (UTC).
+      const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM rounds WHERE ip_hash = ? AND mode IN ('practice', 'archive')")
+        .bind(hash).first("n");
+      if (used >= (Number(env.PRACTICE_PER_DAY) || PRACTICE_PER_DAY)) {
+        throw new HttpError(429, "That's all the practice for today. Come back tomorrow!");
+      }
+    }
+    const prompts = mode === "practice" ? E.randomPrompts(BANK) : E.promptsForDay(BANK, day);
+    const id = crypto.randomUUID();
+    const seed = mode === "practice" ? Math.floor(Math.random() * 1e9) : day * 31;
+    // One daily (and one archive) round per player and day: a second insert is ignored and the first is resumed.
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO rounds (id, pid, mode, day, prompt_ids, seed, created_at, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(id, pid, mode, day, JSON.stringify(prompts.map(p => p.id)), seed, Date.now(), hash).run();
+    round = mode === "practice"
+      ? await env.DB.prepare("SELECT * FROM rounds WHERE id = ?").bind(id).first()
+      : await env.DB.prepare("SELECT * FROM rounds WHERE pid = ? AND mode = ? AND day = ?").bind(pid, mode, day).first();
+  }
 
   const ids = JSON.parse(round.prompt_ids);
   const { results: turns } = await env.DB.prepare("SELECT * FROM turns WHERE round_id = ? ORDER BY idx").bind(round.id).all();
@@ -202,7 +244,7 @@ async function startRound(b, env, ip) {
 
 async function ask(b, env) {
   const round = await loadRound(env, b);
-  const idx = b.idx;
+  const idx = checkIdx(round, b.idx);
   const p = promptOf(round, idx);
   const done = await env.DB.prepare("SELECT COUNT(*) AS n FROM turns WHERE round_id = ? AND ended_at IS NOT NULL")
     .bind(round.id).first("n");
@@ -219,10 +261,11 @@ async function ask(b, env) {
 
 async function guess(b, env) {
   const round = await loadRound(env, b);
-  const p = promptOf(round, b.idx);
+  const idx = checkIdx(round, b.idx);
+  const p = promptOf(round, idx);
   const text = typeof b.text === "string" ? b.text.trim().slice(0, MAX_INPUT) : "";
   if (!text) throw new HttpError(400, "Type an answer");
-  const turn = await getTurn(env, round, b.idx);
+  const turn = await getTurn(env, round, idx);
   if (!turn) throw new HttpError(409, "That question hasn't started.");
   if (turn.ended_at) return { result: resultOf(round, turn) };
 
@@ -291,9 +334,84 @@ async function answers(b, env) {
 
 async function resolve(b, env) {
   const round = await loadRound(env, b);
-  promptOf(round, b.idx);
-  const turn = await getTurn(env, round, b.idx);
+  const idx = checkIdx(round, b.idx);
+  promptOf(round, idx);
+  const turn = await getTurn(env, round, idx);
   if (!turn) throw new HttpError(409, "That question hasn't started.");
   if (turn.ended_at) return { result: resultOf(round, turn) };
   return { result: await endTurn(env, round, turn, { outcome: b.reason === "skip" ? "skip" : "timeout" }, Date.now()) };
+}
+
+/* ---------- stats ---------- */
+
+const POINTS_SQL = `CASE t.tier ${E.TIER_ORDER.map(k => `WHEN '${k}' THEN ${E.TIERS[k].points}`).join(" ")} ELSE 0 END`;
+const BUCKETS = Array.from({ length: 7 }, (_, i) =>
+  ({ min: i * 100, max: i === 6 ? 700 : i * 100 + 99 }));
+
+/**
+ * Scores of every finished daily round for a day, as [[score, rounds], ...] plus the time it was read.
+ * Cached for STATS_CACHE_S with the Workers Cache API (a no-op where that cache isn't available).
+ */
+async function dayScores(env, day, freshAfter) {
+  const key = new Request(`https://stats.loot-drop.internal/day/${day}`);
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  if (cache) {
+    const hit = await cache.match(key).catch(() => null);
+    if (hit) {
+      const data = await hit.json();
+      if (data.at > freshAfter) return data;
+    }
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT score, COUNT(*) AS n FROM (
+       SELECT SUM(${POINTS_SQL}) AS score
+       FROM rounds r JOIN turns t ON t.round_id = r.id
+       WHERE r.mode = 'daily' AND r.day = ?
+       GROUP BY r.id
+       HAVING COUNT(t.ended_at) = json_array_length(r.prompt_ids)
+     ) GROUP BY score`
+  ).bind(day).all();
+  const data = { at: Date.now(), scores: results.map(r => [r.score, r.n]) };
+  if (cache) {
+    await cache.put(key, new Response(JSON.stringify(data), {
+      headers: { "content-type": "application/json", "cache-control": `max-age=${STATS_CACHE_S}` }
+    })).catch(() => {});
+  }
+  return data;
+}
+
+/** After a finished round: its gold next to every finished daily round for the same day. */
+async function stats(b, env) {
+  const round = await loadRound(env, b);
+  const n = JSON.parse(round.prompt_ids).length;
+  const me = await env.DB.prepare(
+    `SELECT COUNT(t.ended_at) AS done, COALESCE(SUM(${POINTS_SQL}), 0) AS score, MAX(t.ended_at) AS last
+     FROM turns t WHERE t.round_id = ?`
+  ).bind(round.id).first();
+  if (!me || me.done < n) throw new HttpError(409, "Finish the drop to see how you did.");
+  const score = me.score;
+  const self = round.mode === "daily";
+  // A daily round that ended after the cached aggregate was read must not be missing from it.
+  const { scores } = await dayScores(env, round.day, self ? me.last : 0);
+
+  let players = 0, total = 0, below = 0, ties = 0;
+  const histogram = BUCKETS.map(x => ({ ...x, n: 0 }));
+  for (const [s, k] of scores) {
+    players += k;
+    total += s * k;
+    if (s < score) below += k;
+    else if (s === score) ties += k;
+    histogram[Math.min(Math.floor(s / 100), histogram.length - 1)].n += k;
+  }
+  if (self) ties -= 1; // compare against the other players only
+  const others = players - (self ? 1 : 0);
+  return {
+    day: round.day,
+    mode: round.mode,
+    score,
+    players,
+    mean: players ? Math.round(total / players) : null,
+    percentile: players >= 5 && others > 0 ? (below + Math.max(0, ties) / 2) / others : null,
+    histogram
+  };
 }

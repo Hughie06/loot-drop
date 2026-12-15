@@ -4,7 +4,9 @@
   "scripts": {
     "dev": "wrangler d1 migrations apply lootdrop --local && wrangler dev",
     "deploy": "wrangler d1 migrations apply lootdrop --remote && wrangler deploy",
-    "test": "node tests/check.js && node tests/api.js"
+    "test": "node tests/check.js && node tests/api.js",
+    "dev:quota": "wrangler d1 migrations apply lootdrop --local && wrangler dev --var PRACTICE_PER_DAY:5",
+    "test:quota": "node tests/api.js --quick --quota=5"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

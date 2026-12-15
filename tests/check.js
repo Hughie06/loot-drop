@@ -1,4 +1,6 @@
 const path=require('path');
+// Answer-matching table + bank property tests live in tests/engine.js.
+const engineRun=require('child_process').spawnSync(process.execPath,[path.join(__dirname,'engine.js')],{stdio:'inherit'});
 const bank=require(path.join(__dirname,'../worker/bank.json'));
 const E=require(path.join(__dirname,'../public/js/engine.js'));
 let bad=0; const ids=new Set();
@@ -14,3 +16,6 @@ for(const [a,b] of cases) console.log(b,'=>',t(a,b));
 console.log('prompts',bank.length,'bad',bad);
 for(let n=1;n<=5;n++) console.log(n,E.promptsForDay(bank,n).map(p=>p.id).join(','));
 console.log('day today',E.dayNumber(new Date(2026,11,12)), E.dayNumber(new Date(2026,11,13)));
+if(E.dayNumber(new Date(2026,11,12))!==1){console.log('dayNumber launch wrong');bad++}
+if(bad||engineRun.status!==0){console.log('CHECK FAILED');process.exit(1)}
+console.log('check ok');

@@ -7,7 +7,7 @@ window.LootFX = (() => {
   const ORDER = ["C", "U", "R", "E", "L"];
   const CHARGE_MS = [650, 850, 1050, 1300, 1700];
   const TURNS = [2, 3, 4, 5, 7];
-  const STATES = ["drop-in", "shake", "idle", "charging", "exploded", "empty", "quake", "summary", "revealed", "boom"];
+  const STATES = ["drop-in", "shake", "idle", "charging", "exploded", "empty", "quake", "summary", "revealed", "boom", "urgent"];
   const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const color = tier => (tier ? css(`--t-${tier}`) : "transparent");
@@ -140,6 +140,16 @@ window.LootFX = (() => {
     text(badge, name, pts, note);
   }
 
+  /** How long the chest spins before it opens for a tier (0 when motion is reduced). */
+  function chargeMs(tier) {
+    return reduced() ? 0 : CHARGE_MS[Math.max(0, ORDER.indexOf(tier))];
+  }
+
+  /** Last seconds on the clock: the vault pulses red. */
+  function urgent(on) {
+    stage().classList.toggle("urgent", !!on);
+  }
+
   /** Count a number up in an element. */
   function countUp(el, to, ms = 900) {
     const from = Number(el.textContent) || 0;
@@ -153,5 +163,5 @@ window.LootFX = (() => {
     requestAnimationFrame(step);
   }
 
-  return { ready, shake, open, miss, summary, countUp, color };
+  return { ready, shake, open, miss, summary, countUp, color, chargeMs, urgent, reduced };
 })();
